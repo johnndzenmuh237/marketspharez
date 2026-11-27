@@ -42,29 +42,28 @@ async function loadJS(c, uid, job, now) {
   const ch = E.normalize(job, uid, s, now); if (ch || (row && row.ver !== 2)) await saveJS(c, uid, job.id, s);
   s.wasDeactivated = was && s.appliedAt == null; return s;
 }
-const pubJS = (s) => ({ applied: s.appliedAt != null, appliedAt: s.appliedAt, dayIdx: s.dayIdx, done: s.done, stage: s.stage, active: s.active, daysCompleted: s.daysCompleted, pending: 0, paid: s.paid, history: s.history.slice(0, 50) });
+const pubJS = (s) => ({ applied: s.appliedAt != null, appliedAt: s.appliedAt, dayIdx: s.dayIdx, done: s.done, stage: s.stage, active: s.active, daysCompleted: s.daysCompleted, lastActive: s.lastActive, pending: 0, paid: s.paid, history: s.history.slice(0, 50) });
 const slim = (q, s) => ({ count: q.count, total: q.total, tasks: q.tasks.map((t) => (t.k === s.active ? t : { k: t.k, d: t.d, title: t.title, pay: t.pay })) });
 const DAYMS = E.DAY, utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
-/* Withdrawal rules: every completed block of 7 WORKED days unlocks the earnings made up to the 7th day of that block.
-   Unlocked earnings stay withdrawable at any time and add up, while the next block keeps counting. */
+/* Withdrawal rules: finishing 7 daily task groups (7 "days of tasks") of a job unlocks the earnings of that job up to the moment the 7th group
+   was completed. It does not matter how many calendar days that took: skipped days pile up and can be finished later. Unlocked earnings stay
+   withdrawable at any time and add up, while the next 7 groups keep counting. */
 async function metaFor(c, uid) {
   const now = Date.now();
   const u = (await c.query("SELECT total_earned, plan, kyc FROM users WHERE uid=$1", [uid])).rows[0];
-  const W = (await c.query("SELECT COUNT(*)::int AS n FROM work_days WHERE uid=$1", [uid])).rows[0].n, blocks = Math.floor(W / 7);
+  const per = (await c.query("SELECT job_id, COUNT(*)::int AS n FROM batch_done WHERE uid=$1 GROUP BY job_id", [uid])).rows;
+  const open = per.some((p) => p.n >= 7), best = per.reduce((m, p) => Math.max(m, p.n), 0);
   let unlocked = 0;
-  if (blocks > 0) {
-    const d = (await c.query("SELECT to_char(day,'YYYY-MM-DD') AS d FROM work_days WHERE uid=$1 ORDER BY day OFFSET $2 LIMIT 1", [uid, blocks * 7 - 1])).rows[0];
-    const until = Date.parse(d.d + "T00:00:00Z") + DAYMS;
-    unlocked = Number((await c.query("SELECT COALESCE(SUM(amount),0) AS s FROM transactions WHERE uid=$1 AND type='earning' AND ts < $2", [uid, until])).rows[0].s);
+  if (open) {
+    unlocked = Number((await c.query(`WITH c AS (SELECT job_id, (COUNT(*) / 7) * 7 AS cut FROM batch_done WHERE uid=$1 GROUP BY job_id HAVING COUNT(*) >= 7),
+      b AS (SELECT d.job_id, d.ts FROM batch_done d JOIN c ON c.job_id = d.job_id AND d.seq = c.cut WHERE d.uid=$1)
+      SELECT COALESCE(SUM(t.amount),0) AS s FROM transactions t JOIN b ON b.job_id = t.job_id WHERE t.uid=$1 AND t.type='earning' AND t.ts <= b.ts`, [uid])).rows[0].s);
   }
   const withdrawn = Number((await c.query("SELECT COALESCE(SUM(-amount),0) AS s FROM transactions WHERE uid=$1 AND type='withdrawal'", [uid])).rows[0].s);
   const pend = Number((await c.query("SELECT COALESCE(SUM((data->>'amount')::numeric),0) AS s FROM requests WHERE uid=$1 AND type='withdrawal' AND status='pending'", [uid])).rows[0].s);
-  const today = (await c.query("SELECT 1 FROM work_days WHERE uid=$1 AND day=$2::date", [uid, utcDay(now)])).rows.length > 0;
-  const hasJob = (await c.query("SELECT 1 FROM job_state WHERE uid=$1 AND applied_at IS NOT NULL LIMIT 1", [uid])).rows.length > 0;
   const mo = Number((await c.query("SELECT COALESCE(SUM(amount),0) AS s FROM transactions WHERE uid=$1 AND type='earning' AND ts>=$2", [uid, Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)])).rows[0].s);
-  const total = Number(u.total_earned), open = blocks > 0, remaining = 7 - (W % 7);
-  const unlockAt = open ? 1 : (W > 0 || hasJob ? now + Math.max(1, remaining - (today ? 1 : 0)) * DAYMS : null); // estimate while locked
-  return { totalEarned: total, plan: u.plan, kyc: u.kyc, available: Math.max(0, r2(unlocked - withdrawn - pend)), open, workedDays: W, daysToUnlock: remaining, unlockAt, month: mo, now };
+  const total = Number(u.total_earned);
+  return { totalEarned: total, plan: u.plan, kyc: u.kyc, available: Math.max(0, r2(unlocked - withdrawn - pend)), open, workedDays: best, progress: best % 7, daysToUnlock: 7 - (best % 7), unlockAt: open ? 1 : null, month: mo, now };
 }
 const reqPub = (r) => ({ id: r.id, type: r.type, status: r.status, adminMessage: r.admin_message, receipt: r.receipt, ts: Number(r.ts), data: r.type === "kyc" ? { fullName: r.data.fullName, docType: r.data.docType } : r.data });
 async function fullState(c, uid, ur) {
@@ -121,10 +120,11 @@ app.post("/api/complete", auth, wrap(async (req, res) => {
     for (const cr of credits) {
       const amt = r2(cr.amount); credited += amt; s.paid = r2(s.paid + amt);
       await c.query("UPDATE users SET total_earned = total_earned + $1 WHERE uid=$2", [amt, uid]);
-      await c.query("INSERT INTO transactions(id,uid,type,descr,amount,status,ts) VALUES($1,$2,'earning',$3,$4,'Credited',$5)", [newId("TX-"), uid, job.title + " — " + cr.desc, amt, now]);
+      await c.query("INSERT INTO transactions(id,uid,type,descr,amount,status,ts,job_id) VALUES($1,$2,'earning',$3,$4,'Credited',$5,$6)", [newId("TX-"), uid, job.title + " — " + cr.desc, amt, now, job.id]);
       s.history.unshift({ date: new Date(now).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" }), amount: amt }); s.history = s.history.slice(0, 200);
     }
     await c.query("INSERT INTO work_days(uid, day) VALUES($1, $2::date) ON CONFLICT DO NOTHING", [uid, utcDay(now)]);
+    if (credits.dayDone) await c.query("INSERT INTO batch_done(uid, job_id, seq, ts) VALUES($1, $2, (SELECT COALESCE(MAX(seq), 0) + 1 FROM batch_done WHERE uid=$1 AND job_id=$2), $3)", [uid, job.id, now]);
     s.lastActive = now; E.normalize(job, uid, s, now); await saveJS(c, uid, job.id, s);
     const out = { job: pubJS(s), credited: r2(credited), meta: await metaFor(c, uid) };
     if (before !== s.baseDay + ":" + s.dayIdx) out.batch = slim(E.queue(job, uid, s), s);
@@ -141,7 +141,7 @@ app.post("/api/withdraw", auth, wrap(async (req, res) => {
   if (!(amount > 0)) throw bad("Enter an amount.");
   await tx(req.u, async (c, ur) => {
     const m = await metaFor(c, uid);
-    if (!m.open) throw bad("Withdrawals unlock after you complete 7 days of work (" + m.workedDays + " of 7 so far).");
+    if (!m.open) throw bad("Withdrawals unlock once you complete 7 days of tasks (" + m.progress + " of 7 so far).");
     if (amount > m.available + 1e-6) throw bad("Amount exceeds your available balance.");
     await c.query("INSERT INTO requests(id,uid,user_name,type,data,ts) VALUES($1,$2,$3,'withdrawal',$4,$5)", [newId("RQ-"), uid, req.u.name, JSON.stringify(data), Date.now()]);
   });
