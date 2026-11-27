@@ -81,7 +81,10 @@ function finishTask(job, uid, s, k) {
   const d = dayOf(k), b = batchFor(job, uid, d), credits = [];
   s.done[k] = 1; s.active = null; s.activeAt = null; s.stageAt = null; delete s.stage[k];
   if (job.perTask) credits.push({ amount: b.tasks[idxOf(k)].pay, desc: "video submitted" });
-  if (doneCount(s, d) >= b.count) { if (!job.perTask && !s.credited[d]) { s.credited[d] = 1; credits.push({ amount: b.total, desc: "daily batch complete" }); } s.daysCompleted++; }
+  credits.dayDone = false;
+  if (doneCount(s, d) >= b.count) { if (!job.perTask && !s.credited[d]) { s.credited[d] = 1; credits.push({ amount: b.total, desc: "daily batch complete" }); } s.daysCompleted++; credits.dayDone = true; }
   return credits;
 }
+const TITLES = { "seo-strategist": "SEO Strategist", "email-marketing-manager": "Email Marketing Manager", "paid-social-specialist": "Paid Social Specialist", "social-media-post": "Social Media Posts", "content-marketing-lead": "Content Marketing Lead", "social-media-manager": "Social Media Manager", "advert-videos": "Advert Videos" };
+J.forEach((j) => { j.title = TITLES[j.id]; });
 module.exports = { DAY, J, batchFor, STRIDE, INACTIVE_MS, newJS, normalize, queue, validKey, finishTask, dayOf, idxOf };
