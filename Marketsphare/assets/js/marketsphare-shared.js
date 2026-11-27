@@ -1,4 +1,4 @@
-/* build: notif-2 — Marketsphare client engine (server-backed). All money logic lives on the server (server/server.js);
+/* build: notif-3 — Marketsphare client engine (server-backed). All money logic lives on the server (server/server.js);
    this file only fetches state, sends actions and keeps a cache the pages read synchronously. */
 (function (w) {
   "use strict";
@@ -102,7 +102,31 @@
     compressImage, simpleAnswerOk: (t) => t.trim().split(/\s+/).filter(Boolean).length >= 3,
     POSTED_JOBS_KEY: "marketsphare_posted_jobs_v1", loadPostedJobs: () => [], savePostedJobs() {} });
 
-  /* ---------- Notification bell: opens a panel with real updates (feedback, credits, withdrawals) ---------- */
+  /* ---------- Sleeping-workspace reminders: a workspace is deactivated after 7 days without activity ---------- */
+  function sleepers() {
+    const st = st0(), out = [];
+    J.forEach((j) => {
+      const s = st[j.id]; if (!s || !s.applied || !s.lastActive) return;
+      const idle = Math.floor((now() - s.lastActive) / DAY); if (idle < 2 || idle >= 7) return;
+      out.push({ id: j.id, title: j.title, idle, left: Math.max(1, Math.ceil((s.lastActive + 7 * DAY - now()) / DAY)) });
+    });
+    return out;
+  }
+  const dayWord = (n) => n + " day" + (n === 1 ? "" : "s");
+  function sleepBanners() {
+    if (!/\/dashboard\/(index|jobs)\.html$/.test(location.pathname)) return;
+    const host = document.querySelector(".app-content"); if (!host) return;
+    let box = document.getElementById("ms-sleep");
+    if (!box) {
+      box = document.createElement("div"); box.id = "ms-sleep"; host.insertBefore(box, host.firstChild);
+      box.addEventListener("click", (e) => { const b = e.target.closest("[data-sx]"); if (!b) return; try { localStorage.setItem(b.dataset.sx, "1"); } catch (x) {} sleepBanners(); });
+    }
+    const uid = (M.currentUser && M.currentUser.uid) || "guest", keyOf2 = (x) => "ms_sleep_x:" + uid + ":" + x.id + ":" + x.idle;
+    box.innerHTML = sleepers().filter((x) => !localStorage.getItem(keyOf2(x))).map((x) =>
+      '<div class="ms-banner warn"><i class=mi-clock></i><div style="flex:1"><b>Your ' + x.title + " workspace has been sleeping for " + dayWord(x.idle) + ".</b> It will be deactivated if it stays inactive for 7 days — only " + dayWord(x.left) + ' left. Complete a task to keep it active. <a href="jobs.html?job=' + x.id + '" style="font-weight:700;text-decoration:underline">Open workspace</a></div><button class="ms-b g" data-sx="' + keyOf2(x) + '">Dismiss</button></div>').join("");
+  }
+
+  /* ---------- Notification bell: opens a panel with real updates (feedback, credits, withdrawals, reminders) ---------- */
   let notifRender = null, notifLoaded = false;
   function initNotifications() {
     const bell = document.querySelector(".notif-bell"); if (!bell || bell.dataset.msNotif) return; bell.dataset.msNotif = "1";
@@ -124,14 +148,17 @@
     const fmt = (ts) => new Date(ts).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
     let current = [];
     function items() {
-      const st = st0(), out = [];
+      const st = st0(), out = [], m = st._meta;
+      sleepers().forEach((x) => out.push({ key: "s:" + x.id + ":" + x.idle, icon: "clock", tone: "warn", title: "Your " + x.title + " workspace has been sleeping for " + dayWord(x.idle), body: "It will be deactivated after 7 days of inactivity — " + dayWord(x.left) + " left. Complete a task to keep it active.", ts: Date.now() }));
+      if (m.open && m.available > 0) out.push({ key: "w:" + m.available, icon: "bank", tone: "good", title: "Withdrawal available — $" + Number(m.available).toFixed(2), body: "Your completed 7-day earnings are ready to withdraw.", ts: Date.now() - 1 });
+      else if (!m.open && (m.workedDays || 0) > 0) out.push({ key: "p:" + m.progress, icon: "trend", tone: "", title: "Withdrawal progress: " + m.progress + " of 7 days of tasks completed", body: "Finish all tasks for 7 days to unlock your first withdrawal.", ts: Date.now() - 2 });
       (st._requests || []).slice(0, 12).forEach((r) => {
         const label = r.type === "withdrawal" ? "Withdrawal" : r.type === "kyc" ? "KYC verification" : "Plan upgrade";
         const extra = r.type === "withdrawal" ? " ($" + Number(r.data.amount).toFixed(2) + ")" : r.type === "upgrade" ? " to " + r.data.plan : "";
         const what = r.status === "pending" ? "is awaiting review" : r.status === "approved" ? "was approved" : "was declined";
         out.push({ key: "r:" + r.id + ":" + r.status, icon: r.status === "approved" ? "okc" : r.status === "rejected" ? "xc" : "clock", tone: r.status === "approved" ? "good" : r.status === "rejected" ? "bad" : "warn", title: label + extra + " " + what, body: r.status !== "pending" && r.adminMessage ? "Feedback: " + r.adminMessage : "", ts: r.ts });
       });
-      (st._meta.tx || []).slice(0, 8).forEach((t) => out.push({ key: "t:" + t.id, icon: t.type === "withdrawal" ? "bank" : "cash", tone: t.type === "withdrawal" ? "good" : "", title: t.type === "withdrawal" ? "Withdrawal completed — $" + Math.abs(t.amount).toFixed(2) : "$" + Number(t.amount).toFixed(2) + " credited", body: t.desc, ts: t.ts }));
+      (m.tx || []).slice(0, 8).forEach((t) => out.push({ key: "t:" + t.id, icon: t.type === "withdrawal" ? "bank" : "cash", tone: t.type === "withdrawal" ? "good" : "", title: t.type === "withdrawal" ? "Withdrawal completed — $" + Math.abs(t.amount).toFixed(2) : "$" + Number(t.amount).toFixed(2) + " credited", body: t.desc, ts: t.ts }));
       return out.sort((a, b) => b.ts - a.ts).slice(0, 15);
     }
     function render() {
@@ -155,8 +182,8 @@
   if (!w.MS_ADMIN_PAGE && M.authReady) {
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initNotifications); else initNotifications();
     M.stateReady = M.authReady.then(boot);
-    M.stateReady.then(() => { notifLoaded = true; if (notifRender) notifRender(true); });
-    w.addEventListener("marketsphare:state-changed", () => { if (notifRender) notifRender(); });
+    M.stateReady.then(() => { notifLoaded = true; if (notifRender) notifRender(true); sleepBanners(); });
+    w.addEventListener("marketsphare:state-changed", () => { if (notifRender) notifRender(); sleepBanners(); });
     setInterval(() => { if (!document.hidden && M.currentUser) refresh(); }, 30000);
     document.addEventListener("visibilitychange", () => { if (!document.hidden && M.currentUser) refresh(); });
   }
